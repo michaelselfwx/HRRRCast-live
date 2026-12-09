@@ -16,6 +16,10 @@ describes; it is only included if named with --members, i.e. after get_mrms.py -
 Usage:
     python src/nc_to_grib2.py 2025-07-03T18 --base_dir $DATAROOT                 # everything found
     python src/nc_to_grib2.py 2025-07-03T18 48 --base_dir $DATAROOT --members avg spr
+    python src/nc_to_grib2.py 2025-07-03T18 --base_dir $DATAROOT --prefix stormcast
+        StormCast (earth2studio examples/04_nowcasting/05_stormcast_tx_example.py) output:
+        stormcast_<mem>_fHH.nc -> stormcast.<mem>.tHHz.pgrb2.fHH, same writer and grid
+        definition (StormCast runs on a crop of the same HRRR grid).
 Needs the NetCDF files (hrrrcast_<mem>_fHH.nc); the cleanup job deletes those, so for a
 cleaned-up case rerun compute_pmm.py from the member NetCDF files (if still there) instead.
 """
@@ -68,6 +72,9 @@ def main():
     ap.add_argument("--start_hour", type=int, default=0)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--overwrite", action="store_true", help="rewrite even correct GRIB2 files")
+    ap.add_argument("--prefix", default="hrrrcast",
+                    help="file prefix: <prefix>_<mem>_fHH.nc -> <prefix>.<mem>.tHHz.pgrb2.fHH "
+                         "(default hrrrcast; stormcast for the StormCast example output)")
     ap.add_argument("--log_level", default="INFO")
     a = ap.parse_args()
     logging.basicConfig(level=a.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s")
@@ -75,8 +82,8 @@ def main():
     init_dt, y, mo, d, hh = utils.validate_datetime(a.inittime)
     case_dir = os.path.join(a.base_dir, f"{y}{mo}{d}", hh)
     found = {}                                   # member -> hours with a NetCDF file
-    for f in glob.glob(os.path.join(case_dir, "hrrrcast_*_f*.nc")):
-        m = re.match(r"hrrrcast_([a-z0-9]+)_f(\d+)\.nc$", os.path.basename(f))   # skips *_precip_fHH.nc
+    for f in glob.glob(os.path.join(case_dir, f"{a.prefix}_*_f*.nc")):
+        m = re.match(rf"{re.escape(a.prefix)}_([a-z0-9]+)_f(\d+)\.nc$", os.path.basename(f))   # skips *_precip_fHH.nc
         if m:
             found.setdefault(m[1], set()).add(int(m[2]))
     # mrms is skipped unless named with --members: its native file is on MRMS's lat/lon grid,
@@ -87,10 +94,10 @@ def main():
     jobs = []
     for mem in members:
         for h in range(a.start_hour, last + 1):
-            nc = os.path.join(case_dir, f"hrrrcast_{mem}_f{h:02d}.nc")
+            nc = os.path.join(case_dir, f"{a.prefix}_{mem}_f{h:02d}.nc")
             if not os.path.exists(nc):
                 continue
-            gb = os.path.join(case_dir, f"hrrrcast.{mem}.t{hh}z.pgrb2.f{h:02d}")
+            gb = os.path.join(case_dir, f"{a.prefix}.{mem}.t{hh}z.pgrb2.f{h:02d}")
             if a.overwrite or not grib_ok(gb, nc):
                 jobs.append((nc, gb, init_dt.isoformat(), h))
     if not jobs:

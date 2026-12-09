@@ -16,6 +16,11 @@
 #   DATAROOT       data root (default $SCRATCH/hrrrcast-data if $SCRATCH is set, else ~/hrrrcast-data)
 #   MODE           auto (default: grace if sbatch exists, else local) / grace / local
 #   MRMS_EXTRA     extra get_mrms.py args, e.g. "--grid hrrrcast" or "--products REFC APCP" or "--overwrite"
+#   GRIB           YES (default) / NO   convert to hrrrcast.mrms.tHHz.pgrb2.fHH (src/nc_to_grib2.py) after
+#                  plotting; needs the members' grid (--grid hrrrcast, the default here). REFC and APCP
+#                  go in the GRIB2; MESH and the QPE sums have no GRIB2 code and stay NetCDF-only
+#   KEEP_NC        NO (default) / YES   after a successful GRIB2 conversion, the hrrrcast_mrms_*.nc files
+#                  are deleted unless YES (rerunning then refetches everything, and replotting needs them)
 #   PLOT           YES (default) / NO
 #   PLOT_PRODUCTS  maps to draw (default: all MRMS fields), e.g. "REFC APCP*"
 #   HRRRCAST_PLOT_DOMAINS  default "tx hcfcd_hrrr"
@@ -26,10 +31,12 @@
 
 set -u
 PACKAGEROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if [ -n "${SCRATCH:-}" ]; then DATAROOT=${DATAROOT:-$SCRATCH/hrrrcast-data}; else DATAROOT=${DATAROOT:-$HOME/hrrrcast-data}; fi
+if [ -n "${SCRATCH:-}" ]; then DATAROOT=${DATAROOT:-$SCRATCH/hrrrcast-data}; else DATAROOT=${DATAROOT:-/mnt/c/users/michaelself/hrrrcast-data}; fi
 MODE=${MODE:-auto}
-MRMS_EXTRA=${MRMS_EXTRA:-}
+MRMS_EXTRA=${MRMS_EXTRA:-"--grid hrrrcast --overwrite"}
 PLOT=${PLOT:-YES}
+GRIB=${GRIB:-YES}
+KEEP_NC=${KEEP_NC:-NO}
 PLOT_PRODUCTS=${PLOT_PRODUCTS:-}
 PLOT_DOMAINS=${HRRRCAST_PLOT_DOMAINS:-tx hcfcd_hrrr}
 VIEWER=${VIEWER:-YES}
@@ -38,7 +45,7 @@ MRMS_CPUS=${MRMS_CPUS:-48}
 HRRRCAST_CONDA_ENV=${HRRRCAST_CONDA_ENV:-hrrrcast}
 
 if [ $# -eq 0 ]; then
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 fi
 if [ "$MODE" == "auto" ]; then
@@ -79,6 +86,16 @@ for INIT in "$@"; do
 
     FETCH="python $PACKAGEROOT/src/get_mrms.py $INIT $LEAD --base_dir $DATAROOT $MRMS_EXTRA"
     PLOTCMD="python $PACKAGEROOT/src/plot.py $INIT $LEAD --members mrms --domains $PLOT_DOMAINS --forecast_dir $DATAROOT --output_dir $DATAROOT"
+    GRIBCMD="python $PACKAGEROOT/src/nc_to_grib2.py $INIT $LEAD --base_dir $DATAROOT --members mrms --overwrite"
+    # delete the MRMS NetCDF only if every hour that has one also got its GRIB2
+    CLEANCMD="python - $CASE_DIR $HH"
+    CLEANPY='import glob,os,re,sys
+d,hh=sys.argv[1],sys.argv[2]
+ncs=sorted(glob.glob(os.path.join(d,"hrrrcast_mrms_f*.nc")))
+miss=[f for f in ncs if not os.path.exists(os.path.join(d,"hrrrcast.mrms.t%sz.pgrb2.f%s"%(hh,re.search(r"_f(\d+)\.nc$",f)[1])))]
+if miss: sys.exit("keeping the MRMS NetCDF: no GRIB2 for "+", ".join(os.path.basename(f) for f in miss))
+for f in ncs+glob.glob(os.path.join(d,"hrrrcast_mrms_precip_f*.nc")): os.remove(f)
+print("removed %d MRMS NetCDF files"%len(ncs))'
 
     if [ "$MODE" == "local" ]; then
         echo "[$INIT] MRMS f00-f$LEAD -> $CASE_DIR"
@@ -86,6 +103,13 @@ for INIT in "$@"; do
         $FETCH || { echo "[$INIT] get_mrms had errors" >&2; status=1; }
         if [ "$PLOT" == "YES" ]; then
             $PLOTCMD || { echo "[$INIT] plot failed" >&2; status=1; }
+        fi
+        if [ "$GRIB" == "YES" ]; then
+            if $GRIBCMD; then
+                [ "$KEEP_NC" == "YES" ] || $CLEANCMD <<< "$CLEANPY" || status=1
+            else
+                echo "[$INIT] GRIB2 conversion failed; keeping the NetCDF" >&2; status=1
+            fi
         fi
         continue
     fi
@@ -109,6 +133,17 @@ echo "MRMS ${INIT}: f00-f${LEAD}, plot=${PLOT}, products: \${HRRRCAST_PLOT_PRODU
 ${FETCH} || echo "WARNING: get_mrms had errors (see above); plotting what was fetched"
 if [ "${PLOT}" == "YES" ]; then
     ${PLOTCMD}
+fi
+if [ "${GRIB}" == "YES" ]; then
+    if ${GRIBCMD}; then
+        if [ "${KEEP_NC}" != "YES" ]; then
+            ${CLEANCMD} <<'PYEOF'
+${CLEANPY}
+PYEOF
+        fi
+    else
+        echo "GRIB2 conversion failed; keeping the NetCDF"
+    fi
 fi
 JOBEOF
     if [ -n "${DRYRUN:-}" ]; then
