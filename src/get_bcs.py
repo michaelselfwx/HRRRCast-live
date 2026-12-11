@@ -50,49 +50,33 @@ class Config:
     MAX_RETRIES = 3
     RETRY_DELAY = 2  # seconds
     TIMEOUT = 300    # seconds
+    # Real-time GFS availability: the forecast runs RUN_DELAY_HOURS after its init time and a GFS
+    # cycle (out to 48 h+) is on the servers GFS_LATENCY_HOURS after its own init time.
+    RUN_DELAY_HOURS = int(os.environ.get("HRRRCAST_RUN_DELAY_HOURS", 1))
+    GFS_LATENCY_HOURS = int(os.environ.get("HRRRCAST_GFS_LATENCY_HOURS", 4))
 
 
 # -------------------------------
 # GFS Download Functions
 # -------------------------------
 def get_gfs_cycle_and_hours(year: str, month: str, day: str, hour: str, lead_hours: int) -> Tuple[datetime, List[int]]:
-    """Pick the GFS cycle at or before the init time and list the forecast hours needed.
+    """Pick the GFS cycle a real-time run would have had, and list the forecast hours needed.
+
+    The forecast is assumed to start Config.RUN_DELAY_HOURS after its init time (when the HRRR
+    analysis is in), and a GFS cycle counts as available Config.GFS_LATENCY_HOURS after its own
+    init time. The newest synoptic cycle available at run time is used, so an 18Z init (run at
+    19Z) gets the 12Z GFS, and 22Z-23Z inits get the 18Z GFS. Applied to archived cases too, so
+    retrospective runs see the same GFS as an operational run would have.
 
     Returns (cycle_datetime, forecast_hours). Forecast hours cover init+1 .. init+lead_hours
     (hour 0 skipped), plus the next synoptic hour after the last valid time if that is not
     synoptic (make_bcs uses it for APCP).
     """
-    hour_int = int(hour)
     cycle_hours = [0, 6, 12, 18]
-
-    # Find the appropriate GFS cycle (must be synoptic hour for initialization)
-    if hour_int in cycle_hours:
-        init_cycle = hour_int
-        init_date_str = f"{year}{month}{day}"
-    else:
-        # Use the most recent synoptic hour
-        previous_cycle = max([c for c in cycle_hours if c < hour_int], default=18)
-        if previous_cycle >= hour_int:
-            # Need to go to previous day
-            dt = datetime(int(year), int(month), int(day)) - timedelta(days=1)
-            init_date_str = dt.strftime("%Y%m%d")
-            init_cycle = 18
-        else:
-            init_date_str = f"{year}{month}{day}"
-            init_cycle = previous_cycle
-
-    # Calculate forecast hours needed
-    if hour_int in cycle_hours:
-        start_forecast_hour = 0
-    else:
-        # Calculate offset from the initialization cycle
-        if init_date_str != f"{year}{month}{day}":
-            # Previous day's 18Z cycle
-            start_forecast_hour = (24 - 18) + hour_int
-        else:
-            start_forecast_hour = hour_int - init_cycle
-
-    init_dt = datetime(int(init_date_str[:4]), int(init_date_str[4:6]), int(init_date_str[6:8]), init_cycle)
+    init = datetime(int(year), int(month), int(day), int(hour))
+    usable = init + timedelta(hours=Config.RUN_DELAY_HOURS - Config.GFS_LATENCY_HOURS)
+    init_dt = usable.replace(hour=usable.hour - usable.hour % 6, minute=0, second=0, microsecond=0)
+    start_forecast_hour = int((init - init_dt).total_seconds() // 3600)
     fhs = [fh_ + start_forecast_hour for fh_ in range(1, lead_hours + 1)]
 
     if lead_hours > 0:
@@ -355,10 +339,18 @@ def main():
     parser.add_argument('--stitch_cycles', action='store_true',
                        help="THREDDS only: fill valid times missing from the GFS cycle with short leads from "
                             "later cycles (some months only keep f000-f006). Uses post-init information.")
+    parser.add_argument('--run_delay', type=int, default=Config.RUN_DELAY_HOURS,
+                       help="Hours after init the forecast is assumed to start (default %(default)s; "
+                            "env HRRRCAST_RUN_DELAY_HOURS)")
+    parser.add_argument('--gfs_latency', type=int, default=Config.GFS_LATENCY_HOURS,
+                       help="Hours after a GFS cycle's init time it is available (default %(default)s; "
+                            "env HRRRCAST_GFS_LATENCY_HOURS). --run_delay 0 --gfs_latency 0 gives the "
+                            "old behaviour (GFS cycle at or before init, which an operational run would not have)")
     parser.add_argument('--log_level', default='INFO', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
                        help='Set logging level (default: INFO)')
     
     args = parser.parse_args()
+    Config.RUN_DELAY_HOURS, Config.GFS_LATENCY_HOURS = args.run_delay, args.gfs_latency
     
     # Setup logging
     logger = setup_logging(args.log_level)
